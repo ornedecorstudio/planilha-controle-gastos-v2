@@ -1,0 +1,30 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+
+# env files (contain secrets)
+.env
+.env.local
+.env*.local
+
+# vercel
+.vercel
+
+# misc
+*.tsbuildinfo
+next-env.d.ts
+nul
+
+# temp/test files
+logs_result.json
+test-*.mjs
+PROMPT-ML.md
+
+# claude config
+.claude/
+
+# unrelated repos
+Claude-Code-Promts-main/

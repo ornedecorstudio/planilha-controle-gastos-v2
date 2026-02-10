@@ -1,10 +1,77 @@
 import { NextResponse } from 'next/server';
-import { categorizarML } from '@/lib/ml/categorizer';
+import { createServerClient } from '@/lib/supabase';
 
 // ============================================================
 // CATEGORIZACAO DETERMINISTICA AMPLIADA
-// Regras fixas do negocio: AliExpress = SEMPRE PJ
+// Prioridade: 1) Regras do usuario  2) Regras fixas  3) IA
 // ============================================================
+
+// === Carrega regras customizadas do usuario (cache por 60s) ===
+let regrasCache = null;
+let regrasCacheTimestamp = 0;
+const CACHE_TTL = 60_000; // 60 segundos
+
+async function carregarRegrasUsuario() {
+  const agora = Date.now();
+  if (regrasCache && (agora - regrasCacheTimestamp) < CACHE_TTL) {
+    return regrasCache;
+  }
+
+  try {
+    const supabase = createServerClient();
+    const { data, error } = await supabase
+      .from('regras_usuario')
+      .select('*')
+      .eq('ativo', true)
+      .order('prioridade', { ascending: false });
+
+    if (error) {
+      console.error('Erro ao carregar regras do usuario:', error);
+      return [];
+    }
+
+    regrasCache = data || [];
+    regrasCacheTimestamp = agora;
+    return regrasCache;
+  } catch (err) {
+    console.error('Erro ao carregar regras do usuario:', err);
+    return [];
+  }
+}
+
+// === Aplica regras customizadas do usuario ===
+function aplicarRegrasUsuario(descricao, regras) {
+  const desc = descricao.toUpperCase().trim();
+
+  for (const regra of regras) {
+    const padrao = regra.padrao.toUpperCase().trim();
+    let match = false;
+
+    switch (regra.tipo_match) {
+      case 'exato':
+        match = desc === padrao;
+        break;
+      case 'comeca_com':
+        match = desc.startsWith(padrao);
+        break;
+      case 'contem':
+      default:
+        match = desc.includes(padrao);
+        break;
+    }
+
+    if (match) {
+      return {
+        categoria: regra.categoria,
+        incluir: regra.incluir,
+        confianca: 'alta',
+        fonte: 'regra_usuario'
+      };
+    }
+  }
+
+  return null; // Nenhuma regra do usuario se aplica
+}
 
 function categorizarDeterministico(descricao) {
   const desc = descricao.toUpperCase().trim();
@@ -354,6 +421,10 @@ export async function POST(request) {
       return NextResponse.json({ error: 'Nenhuma transacao fornecida' }, { status: 400 });
     }
 
+    // ===== PASSO 0: Carrega regras customizadas do usuario =====
+    const regrasUsuario = await carregarRegrasUsuario();
+    let regrasAplicadas = 0;
+
     // ===== PASSO 1: Categorizacao deterministica =====
     const resultados = [];
     const duvidosos = [];
@@ -405,6 +476,17 @@ export async function POST(request) {
         continue;
       }
 
+      // ===== PASSO 1a: Regras customizadas do usuario (PRIORIDADE MAXIMA) =====
+      if (regrasUsuario.length > 0) {
+        const regraResult = aplicarRegrasUsuario(t.descricao, regrasUsuario);
+        if (regraResult) {
+          resultados[i] = { categoria: regraResult.categoria, incluir: regraResult.incluir };
+          regrasAplicadas++;
+          continue;
+        }
+      }
+
+      // ===== PASSO 1b: Regras deterministicas do sistema =====
       const resultado = categorizarDeterministico(t.descricao);
 
       if (resultado.categoria !== null) {
@@ -415,66 +497,28 @@ export async function POST(request) {
       }
     }
 
-    // ===== PASSO 2: Se ha casos duvidosos, usar ML local -> Claude API =====
-    let mlResolvidos = 0;
-    let iaResolvidos = 0;
+    // ===== PASSO 2: Se ha casos duvidosos, usar IA =====
+    if (duvidosos.length > 0 && process.env.ANTHROPIC_API_KEY) {
+      try {
+        const respostasIA = await categorizarComIA(duvidosos, tipo_cartao);
 
-    if (duvidosos.length > 0) {
-      // Passo 2a: Tentar modelo ML local primeiro
-      const aindaDuvidosos = [];
-
-      for (const d of duvidosos) {
-        try {
-          const mlResult = await categorizarML(d.descricao, d.valor, d.banco);
-
-          if (mlResult && mlResult.confianca >= 0.8) {
-            // Alta confiança: aceitar ML automaticamente
-            const incluir = mlResult.tipo === 'PJ';
-            resultados[d.index] = { categoria: mlResult.categoria, incluir };
-            mlResolvidos++;
-          } else if (mlResult && mlResult.confianca >= 0.5) {
-            // Média confiança: aceitar ML mas marcar para revisão
-            const incluir = mlResult.tipo === 'PJ';
-            resultados[d.index] = { categoria: mlResult.categoria, incluir };
-            mlResolvidos++;
+        for (let j = 0; j < duvidosos.length; j++) {
+          const idx = duvidosos[j].index;
+          if (respostasIA[j]) {
+            resultados[idx] = respostasIA[j];
           } else {
-            // Baixa confiança ou ML indisponível: enviar para Claude API
-            aindaDuvidosos.push(d);
-          }
-        } catch (mlError) {
-          console.error('[ML] Erro na categorização:', mlError.message);
-          aindaDuvidosos.push(d);
-        }
-      }
-
-      if (mlResolvidos > 0) {
-        console.log(`[categorize] ML local resolveu ${mlResolvidos}/${duvidosos.length} duvidosos`);
-      }
-
-      // Passo 2b: Restantes vão para Claude API
-      if (aindaDuvidosos.length > 0 && process.env.ANTHROPIC_API_KEY) {
-        try {
-          const respostasIA = await categorizarComIA(aindaDuvidosos, tipo_cartao);
-
-          for (let j = 0; j < aindaDuvidosos.length; j++) {
-            const idx = aindaDuvidosos[j].index;
-            if (respostasIA[j]) {
-              resultados[idx] = respostasIA[j];
-              iaResolvidos++;
-            } else {
-              resultados[idx] = { categoria: 'Outros', incluir: false };
-            }
-          }
-        } catch (iaError) {
-          console.error('Erro na IA, usando fallback:', iaError);
-          for (const d of aindaDuvidosos) {
-            resultados[d.index] = { categoria: 'Outros', incluir: false };
+            resultados[idx] = { categoria: 'Outros', incluir: false };
           }
         }
-      } else if (aindaDuvidosos.length > 0) {
-        for (const d of aindaDuvidosos) {
+      } catch (iaError) {
+        console.error('Erro na IA, usando fallback:', iaError);
+        for (const d of duvidosos) {
           resultados[d.index] = { categoria: 'Outros', incluir: false };
         }
+      }
+    } else {
+      for (const d of duvidosos) {
+        resultados[d.index] = { categoria: 'Outros', incluir: false };
       }
     }
 
@@ -483,8 +527,8 @@ export async function POST(request) {
       stats: {
         total: transacoes.length,
         automaticos: transacoes.length - duvidosos.length,
-        mlLocal: mlResolvidos,
-        analisadosIA: iaResolvidos
+        regrasUsuario: regrasAplicadas,
+        analisadosIA: duvidosos.length
       }
     });
 
